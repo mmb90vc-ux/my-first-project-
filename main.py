@@ -11,7 +11,7 @@ from fastapi.responses import HTMLResponse
 
 app = FastAPI(title="CryptoAI Tabdeal Futures")
 
-BASE_URL = os.getenv("TABDEAL_BASE_URL", "https://api1.tabdeal.org")
+BASE_URL = "https://api.bidsasks.com/api/v2/futures/public"
 INTERVAL = "5m"
 SCAN_INTERVAL = 300
 MIN_SCORE = 75
@@ -25,30 +25,49 @@ lock = threading.Lock()
 
 
 def api_get(path, params=None):
-    response = requests.get(BASE_URL + path, params=params, timeout=20)
+    response = requests.get(
+        BASE_URL + path,
+        params=params,
+        timeout=20
+    )
     response.raise_for_status()
     return response.json()
 
 
 def get_symbols():
     global markets
+
     if markets:
         return markets
 
-    data = api_get("/r/fapi/v1/exchangeInfo")
+    data = api_get("/markets")
+
+    if isinstance(data, dict):
+        data = data.get("markets", data.get("data", []))
+
+    if not isinstance(data, list):
+        raise RuntimeError("ساختار فهرست بازارها نامعتبر است")
+
     symbols = []
 
-    for item in data.get("symbols", []):
-        if item.get("status") != "TRADING":
+    for item in data:
+        if not isinstance(item, dict):
             continue
-        symbol = item.get("symbol")
-        quote = item.get("quoteAsset")
-        contract = item.get("contractType")
-        if symbol and (not quote or quote == "USDT") and (not contract or contract == "PERPETUAL"):
-            symbols.append(symbol)
+
+        market_id = item.get("id")
+        quote = str(item.get("quote_currency", "")).lower()
+        status = str(item.get("status", "")).lower()
+
+        if (
+            market_id
+            and quote == "usdt"
+            and status == "active"
+            and str(market_id).endswith("-perp")
+        ):
+            symbols.append(market_id)
 
     if not symbols:
-        raise RuntimeError("هیچ بازار فعال فیوچرز پیدا نشد")
+        raise RuntimeError("هیچ بازار فعال USDT Perpetual پیدا نشد")
 
     markets = sorted(set(symbols))
     return markets
@@ -56,50 +75,128 @@ def get_symbols():
 
 def rsi_calc(close):
     delta = close.diff()
+
     gain = delta.clip(lower=0)
     loss = -delta.clip(upper=0)
-    avg_gain = gain.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
-    avg_loss = loss.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
+
+    avg_gain = gain.ewm(
+        alpha=1 / 14,
+        adjust=False,
+        min_periods=14
+    ).mean()
+
+    avg_loss = loss.ewm(
+        alpha=1 / 14,
+        adjust=False,
+        min_periods=14
+    ).mean()
+
     rs = avg_gain / avg_loss.replace(0, 1e-10)
+
     return 100 - (100 / (1 + rs))
 
 
 def analyze(symbol):
-    data = api_get("/r/fapi/v1/klines", {"symbol": symbol, "interval": INTERVAL, "limit": 120})
+    data = api_get(
+        f"/markets/{symbol}/klines",
+        {
+            "interval": INTERVAL,
+            "limit": 120
+        }
+    )
+
     if not isinstance(data, list) or len(data) < 70:
         raise ValueError("داده کندل کافی نیست")
 
     df = pd.DataFrame(data)
-    if df.shape[1] < 6:
+
+    required = [
+        "open_time",
+        "open_price",
+        "high_price",
+        "low_price",
+        "close_price",
+        "volume"
+    ]
+
+    if not all(col in df.columns for col in required):
         raise ValueError("ساختار کندل نامعتبر است")
 
-    df = df.iloc[:, :6].copy()
-    df.columns = ["time", "open", "high", "low", "close", "volume"]
+    df = df[required].copy()
+
+    df.columns = [
+        "time",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume"
+    ]
 
     for col in ["open", "high", "low", "close", "volume"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
+        df[col] = pd.to_numeric(
+            df[col],
+            errors="coerce"
+        )
+
+    df["time"] = pd.to_numeric(
+        df["time"],
+        errors="coerce"
+    )
+
     df = df.dropna()
 
-    df["ema20"] = df["close"].ewm(span=20, adjust=False).mean()
-    df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
+    # مرتب‌سازی کندل‌ها از قدیمی به جدید
+    df = df.sort_values("time").reset_index(drop=True)
+
+    if len(df) < 70:
+        raise ValueError("تعداد کندل معتبر کافی نیست")
+
+    df["ema20"] = df["close"].ewm(
+        span=20,
+        adjust=False
+    ).mean()
+
+    df["ema50"] = df["close"].ewm(
+        span=50,
+        adjust=False
+    ).mean()
+
     df["rsi"] = rsi_calc(df["close"])
 
-    fast = df["close"].ewm(span=12, adjust=False).mean()
-    slow = df["close"].ewm(span=26, adjust=False).mean()
+    fast = df["close"].ewm(
+        span=12,
+        adjust=False
+    ).mean()
+
+    slow = df["close"].ewm(
+        span=26,
+        adjust=False
+    ).mean()
+
     macd = fast - slow
-    df["macd_hist"] = macd - macd.ewm(span=9, adjust=False).mean()
+
+    df["macd_hist"] = (
+        macd - macd.ewm(span=9, adjust=False).mean()
+    )
 
     previous = df["close"].shift(1)
-    tr = pd.concat([
-        df["high"] - df["low"],
-        (df["high"] - previous).abs(),
-        (df["low"] - previous).abs()
-    ], axis=1).max(axis=1)
+
+    tr = pd.concat(
+        [
+            df["high"] - df["low"],
+            (df["high"] - previous).abs(),
+            (df["low"] - previous).abs()
+        ],
+        axis=1
+    ).max(axis=1)
 
     df["atr"] = tr.rolling(14).mean()
     df["volume_avg"] = df["volume"].rolling(20).mean()
 
+    # آخرین کندل بسته‌شده
     candle = df.iloc[-2]
+
     price = float(candle["close"])
     atr = float(candle["atr"])
     rsi = float(candle["rsi"])
@@ -109,8 +206,20 @@ def analyze(symbol):
     volume_avg = float(candle["volume_avg"])
     volume = float(candle["volume"])
 
-    if not all(pd.notna(x) for x in [price, atr, rsi, ema20, ema50, macd_hist, volume_avg]):
+    if not all(
+        pd.notna(x)
+        for x in [
+            price,
+            atr,
+            rsi,
+            ema20,
+            ema50,
+            macd_hist,
+            volume_avg
+        ]
+    ):
         raise ValueError("اندیکاتور نامعتبر است")
+
     if price <= 0 or atr <= 0:
         raise ValueError("قیمت یا ATR نامعتبر است")
 
@@ -149,6 +258,7 @@ def analyze(symbol):
     if long_score >= MIN_SCORE and long_score > short_score:
         direction = "LONG"
         score = long_score
+
     elif short_score >= MIN_SCORE and short_score > long_score:
         direction = "SHORT"
         score = short_score
@@ -170,6 +280,7 @@ def analyze(symbol):
         result["stop_loss"] = round(price - 1.5 * atr, 8)
         result["take_profit_1"] = round(price + 1.5 * atr, 8)
         result["take_profit_2"] = round(price + 2.5 * atr, 8)
+
     elif direction == "SHORT":
         result["stop_loss"] = round(price + 1.5 * atr, 8)
         result["take_profit_1"] = round(price - 1.5 * atr, 8)
@@ -180,22 +291,39 @@ def analyze(symbol):
 
 def scan_market():
     global signals, errors, last_update
+
     new_signals = []
     new_errors = []
+
     symbols = get_symbols()
 
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        jobs = {pool.submit(analyze, symbol): symbol for symbol in symbols}
+
+        jobs = {
+            pool.submit(analyze, symbol): symbol
+            for symbol in symbols
+        }
+
         for future in as_completed(jobs):
             symbol = jobs[future]
+
             try:
                 result = future.result()
+
                 if result["direction"] in ("LONG", "SHORT"):
                     new_signals.append(result)
-            except Exception as exc:
-                new_errors.append({"symbol": symbol, "error": str(exc)[:200]})
 
-    new_signals.sort(key=lambda item: item["score"], reverse=True)
+            except Exception as exc:
+                new_errors.append({
+                    "symbol": symbol,
+                    "error": str(exc)[:200]
+                })
+
+    new_signals.sort(
+        key=lambda item: item["score"],
+        reverse=True
+    )
+
     with lock:
         signals = new_signals
         errors = new_errors
@@ -204,18 +332,27 @@ def scan_market():
 
 def scanner_loop():
     global errors
+
     while True:
         try:
             scan_market()
+
         except Exception as exc:
             with lock:
-                errors = [{"symbol": "SCANNER", "error": str(exc)[:200]}]
+                errors = [{
+                    "symbol": "SCANNER",
+                    "error": str(exc)[:200]
+                }]
+
         time.sleep(SCAN_INTERVAL)
 
 
 @app.on_event("startup")
 def start_scanner():
-    threading.Thread(target=scanner_loop, daemon=True).start()
+    threading.Thread(
+        target=scanner_loop,
+        daemon=True
+    ).start()
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -236,12 +373,18 @@ td,th{padding:12px;text-align:center;border-bottom:1px solid #35445e}
 </style>
 </head>
 <body>
-<h1>CryptoAI | سیگنال فیوچرز تبدیل</h1>
+<h1>CryptoAI | سیگنال فیوچرز</h1>
 <p>اسکن خودکار بازار | تایم‌فریم ۵ دقیقه</p>
 <div class="panel" id="status">در حال دریافت اطلاعات...</div>
 <div class="panel">
 <table>
-<thead><tr><th>نماد</th><th>جهت</th><th>امتیاز</th><th>ورود</th><th>حد ضرر</th><th>هدف اول</th><th>هدف دوم</th><th>RSI</th></tr></thead>
+<thead>
+<tr>
+<th>نماد</th><th>جهت</th><th>امتیاز</th>
+<th>ورود</th><th>حد ضرر</th><th>هدف اول</th>
+<th>هدف دوم</th><th>RSI</th>
+</tr>
+</thead>
 <tbody id="rows"></tbody>
 </table>
 </div>
@@ -250,11 +393,30 @@ async function refresh(){
 try{
 const response=await fetch('/api/signals');
 const data=await response.json();
-document.getElementById('status').textContent='آخرین اسکن: '+(data.last_update||'در انتظار')+' | سیگنال‌ها: '+data.signals.length+' | خطاها: '+data.errors.length;
-document.getElementById('rows').innerHTML=data.signals.length?data.signals.map(s=>'<tr><td>'+s.symbol+'</td><td class="'+s.direction+'">'+s.direction+'</td><td>'+s.score+'</td><td>'+s.entry+'</td><td>'+s.stop_loss+'</td><td>'+s.take_profit_1+'</td><td>'+s.take_profit_2+'</td><td>'+s.rsi+'</td></tr>').join(''):'<tr><td colspan="8">فعلاً سیگنالی وجود ندارد</td></tr>';
-}catch(e){document.getElementById('status').textContent='خطا در دریافت اطلاعات';}
+
+document.getElementById('status').textContent=
+'آخرین اسکن: '+(data.last_update||'در انتظار')+
+' | سیگنال‌ها: '+data.signals.length+
+' | خطاها: '+data.errors.length;
+
+document.getElementById('rows').innerHTML=
+data.signals.length?
+data.signals.map(s=>
+'<tr><td>'+s.symbol+'</td><td class="'+s.direction+
+'">'+s.direction+'</td><td>'+s.score+
+'</td><td>'+s.entry+'</td><td>'+s.stop_loss+
+'</td><td>'+s.take_profit_1+'</td><td>'+
+s.take_profit_2+'</td><td>'+s.rsi+'</td></tr>'
+).join(''):
+'<tr><td colspan="8">فعلاً سیگنالی وجود ندارد</td></tr>';
+
+}catch(e){
+document.getElementById('status').textContent=
+'خطا در دریافت اطلاعات';
 }
-refresh();setInterval(refresh,15000);
+}
+refresh();
+setInterval(refresh,15000);
 </script>
 </body>
 </html>"""
@@ -263,14 +425,23 @@ refresh();setInterval(refresh,15000);
 @app.get("/api/signals")
 def get_signals():
     with lock:
-        return {"signals": list(signals), "errors": list(errors), "last_update": last_update}
+        return {
+            "signals": list(signals),
+            "errors": list(errors),
+            "last_update": last_update
+        }
 
 
 @app.get("/api/markets")
 def get_markets():
     try:
         symbols = get_symbols()
-        return {"count": len(symbols), "symbols": symbols}
+
+        return {
+            "count": len(symbols),
+            "symbols": symbols
+        }
+
     except Exception as exc:
         return {"error": str(exc)}
 
@@ -278,4 +449,9 @@ def get_markets():
 @app.get("/api/health")
 def health():
     with lock:
-        return {"status": "ok", "signals": len(signals), "errors": len(errors), "last_update": last_update}
+        return {
+            "status": "ok",
+            "signals": len(signals),
+            "errors": len(errors),
+            "last_update": last_update
+        }
