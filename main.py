@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
 import requests
+import psycopg
 import pandas as pd
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
