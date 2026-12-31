@@ -23,7 +23,35 @@ errors = []
 last_update = None
 markets = []
 lock = threading.Lock()
+DATABASE_URL = os.getenv("DATABASE_URL")
 
+
+def get_db_connection():
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL تنظیم نشده است")
+
+    return psycopg.connect(DATABASE_URL)
+
+
+def init_db():
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS trading_signals (
+                    id BIGSERIAL PRIMARY KEY,
+                    symbol TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    score DOUBLE PRECISION,
+                    entry DOUBLE PRECISION,
+                    stop_loss DOUBLE PRECISION,
+                    take_profit_1 DOUBLE PRECISION,
+                    take_profit_2 DOUBLE PRECISION,
+                    rsi DOUBLE PRECISION,
+                    status TEXT,
+                    signal_time TIMESTAMPTZ,
+                    created_at TIMESTAMPTZ DEFAULT NOW()
+                )
+            """)
 
 def api_get(path, params=None):
     response = requests.get(
@@ -350,6 +378,12 @@ def scanner_loop():
 
 @app.on_event("startup")
 def start_scanner():
+    try:
+        init_db()
+        print("Database connected successfully")
+    except Exception as exc:
+        print(f"Database error: {exc}")
+
     threading.Thread(
         target=scanner_loop,
         daemon=True
