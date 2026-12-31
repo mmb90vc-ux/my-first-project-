@@ -1,3 +1,4 @@
+
 import os
 import time
 import threading
@@ -13,6 +14,8 @@ from fastapi.responses import HTMLResponse
 app = FastAPI(title="CryptoAI Tabdeal Futures")
 
 BASE_URL = "https://api.bidsasks.com/api/v2/futures/public"
+DATABASE_URL = os.getenv("DATABASE_URL")
+
 INTERVAL = "5m"
 SCAN_INTERVAL = 300
 MIN_SCORE = 75
@@ -22,9 +25,14 @@ signals = []
 errors = []
 last_update = None
 markets = []
-lock = threading.Lock()
-DATABASE_URL = os.getenv("DATABASE_URL")
+markets_updated = 0
 
+lock = threading.Lock()
+scan_lock = threading.Lock()
+stop_event = threading.Event()
+
+
+# ---------------- DATABASE ----------------
 
 def get_db_connection():
     if not DATABASE_URL:
@@ -49,9 +57,75 @@ def init_db():
                     rsi DOUBLE PRECISION,
                     status TEXT,
                     signal_time TIMESTAMPTZ,
+                    candle_time TIMESTAMPTZ,
                     created_at TIMESTAMPTZ DEFAULT NOW()
                 )
             """)
+
+            cur.execute("""
+                ALTER TABLE trading_signals
+                ADD COLUMN IF NOT EXISTS candle_time TIMESTAMPTZ
+            """)
+
+            cur.execute("""
+                DELETE FROM trading_signals a
+                USING trading_signals b
+                WHERE a.id < b.id
+                AND a.symbol = b.symbol
+                AND a.direction = b.direction
+                AND a.candle_time = b.candle_time
+                AND a.candle_time IS NOT NULL
+            """)
+
+            cur.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS
+                idx_signal_unique_candle
+                ON trading_signals(symbol, direction, candle_time)
+                WHERE candle_time IS NOT NULL
+            """)
+
+
+def save_signals(items):
+    if not items:
+        return
+
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            for item in items:
+                cur.execute("""
+                    INSERT INTO trading_signals (
+                        symbol,
+                        direction,
+                        score,
+                        entry,
+                        stop_loss,
+                        take_profit_1,
+                        take_profit_2,
+                        rsi,
+                        status,
+                        signal_time,
+                        candle_time
+                    )
+                    VALUES (
+                        %(symbol)s,
+                        %(direction)s,
+                        %(score)s,
+                        %(entry)s,
+                        %(stop_loss)s,
+                        %(take_profit_1)s,
+                        %(take_profit_2)s,
+                        %(rsi)s,
+                        %(status)s,
+                        %(signal_time)s,
+                        %(candle_time)s
+                    )
+                    ON CONFLICT (symbol, direction, candle_time)
+                    WHERE candle_time IS NOT NULL
+                    DO NOTHING
+                """, item)
+
+
+# ---------------- EXCHANGE API ----------------
 
 def api_get(path, params=None):
     response = requests.get(
@@ -59,20 +133,24 @@ def api_get(path, params=None):
         params=params,
         timeout=20
     )
+
     response.raise_for_status()
     return response.json()
 
 
 def get_symbols():
-    global markets
+    global markets, markets_updated
 
-    if markets:
+    if markets and time.time() - markets_updated < 1800:
         return markets
 
     data = api_get("/markets")
 
     if isinstance(data, dict):
-        data = data.get("markets", data.get("data", []))
+        data = data.get(
+            "markets",
+            data.get("data", [])
+        )
 
     if not isinstance(data, list):
         raise RuntimeError("ساختار فهرست بازارها نامعتبر است")
@@ -84,8 +162,13 @@ def get_symbols():
             continue
 
         market_id = item.get("id")
-        quote = str(item.get("quote_currency", "")).lower()
-        status = str(item.get("status", "")).lower()
+        quote = str(
+            item.get("quote_currency", "")
+        ).lower()
+
+        status = str(
+            item.get("status", "")
+        ).lower()
 
         if (
             market_id
@@ -96,11 +179,17 @@ def get_symbols():
             symbols.append(market_id)
 
     if not symbols:
-        raise RuntimeError("هیچ بازار فعال USDT Perpetual پیدا نشد")
+        raise RuntimeError(
+            "بازار فعال USDT Perpetual پیدا نشد"
+        )
 
     markets = sorted(set(symbols))
+    markets_updated = time.time()
+
     return markets
 
+
+# ---------------- TECHNICAL ANALYSIS ----------------
 
 def rsi_calc(close):
     delta = close.diff()
@@ -125,6 +214,24 @@ def rsi_calc(close):
     return 100 - (100 / (1 + rs))
 
 
+def get_candles(data):
+    if isinstance(data, dict):
+        data = data.get(
+            "data",
+            data.get(
+                "klines",
+                data.get("candles", [])
+            )
+        )
+
+    if not isinstance(data, list):
+        raise ValueError(
+            "ساختار پاسخ کندل نامعتبر است"
+        )
+
+    return data
+
+
 def analyze(symbol):
     data = api_get(
         f"/markets/{symbol}/klines",
@@ -134,7 +241,9 @@ def analyze(symbol):
         }
     )
 
-    if not isinstance(data, list) or len(data) < 70:
+    data = get_candles(data)
+
+    if len(data) < 70:
         raise ValueError("داده کندل کافی نیست")
 
     df = pd.DataFrame(data)
@@ -149,7 +258,9 @@ def analyze(symbol):
     ]
 
     if not all(col in df.columns for col in required):
-        raise ValueError("ساختار کندل نامعتبر است")
+        raise ValueError(
+            "نام ستون‌های کندل با انتظار برنامه متفاوت است"
+        )
 
     df = df[required].copy()
 
@@ -162,25 +273,31 @@ def analyze(symbol):
         "volume"
     ]
 
-    for col in ["open", "high", "low", "close", "volume"]:
+    for col in [
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "time"
+    ]:
         df[col] = pd.to_numeric(
             df[col],
             errors="coerce"
         )
 
-    df["time"] = pd.to_numeric(
-        df["time"],
-        errors="coerce"
-    )
-
     df = df.dropna()
 
-    # مرتب‌سازی کندل‌ها از قدیمی به جدید
-    df = df.sort_values("time").reset_index(drop=True)
+    df = df.sort_values(
+        "time"
+    ).reset_index(drop=True)
 
     if len(df) < 70:
-        raise ValueError("تعداد کندل معتبر کافی نیست")
+        raise ValueError(
+            "تعداد کندل معتبر کافی نیست"
+        )
 
+    # EMA
     df["ema20"] = df["close"].ewm(
         span=20,
         adjust=False
@@ -191,8 +308,10 @@ def analyze(symbol):
         adjust=False
     ).mean()
 
+    # RSI
     df["rsi"] = rsi_calc(df["close"])
 
+    # MACD
     fast = df["close"].ewm(
         span=12,
         adjust=False
@@ -206,9 +325,13 @@ def analyze(symbol):
     macd = fast - slow
 
     df["macd_hist"] = (
-        macd - macd.ewm(span=9, adjust=False).mean()
+        macd - macd.ewm(
+            span=9,
+            adjust=False
+        ).mean()
     )
 
+    # ATR
     previous = df["close"].shift(1)
 
     tr = pd.concat(
@@ -221,7 +344,11 @@ def analyze(symbol):
     ).max(axis=1)
 
     df["atr"] = tr.rolling(14).mean()
-    df["volume_avg"] = df["volume"].rolling(20).mean()
+
+    # Volume
+    df["volume_avg"] = (
+        df["volume"].rolling(20).mean()
+    )
 
     # آخرین کندل بسته‌شده
     candle = df.iloc[-2]
@@ -235,23 +362,23 @@ def analyze(symbol):
     volume_avg = float(candle["volume_avg"])
     volume = float(candle["volume"])
 
-    if not all(
-        pd.notna(x)
-        for x in [
-            price,
-            atr,
-            rsi,
-            ema20,
-            ema50,
-            macd_hist,
-            volume_avg
-        ]
-    ):
+    values = [
+        price,
+        atr,
+        rsi,
+        ema20,
+        ema50,
+        macd_hist,
+        volume_avg
+    ]
+
+    if not all(pd.notna(x) for x in values):
         raise ValueError("اندیکاتور نامعتبر است")
 
     if price <= 0 or atr <= 0:
         raise ValueError("قیمت یا ATR نامعتبر است")
 
+    # امتیازدهی
     long_score = 0
     short_score = 0
 
@@ -284,13 +411,32 @@ def analyze(symbol):
     direction = "WAIT"
     score = max(long_score, short_score)
 
-    if long_score >= MIN_SCORE and long_score > short_score:
+    if (
+        long_score >= MIN_SCORE
+        and long_score > short_score
+    ):
         direction = "LONG"
         score = long_score
 
-    elif short_score >= MIN_SCORE and short_score > long_score:
+    elif (
+        short_score >= MIN_SCORE
+        and short_score > long_score
+    ):
         direction = "SHORT"
         score = short_score
+
+    # زمان کندل
+    candle_timestamp = float(candle["time"])
+
+    if candle_timestamp > 100000000000:
+        candle_timestamp /= 1000
+
+    candle_time = datetime.fromtimestamp(
+        candle_timestamp,
+        tz=timezone.utc
+    )
+
+    now = datetime.now(timezone.utc)
 
     result = {
         "symbol": symbol,
@@ -302,67 +448,111 @@ def analyze(symbol):
         "take_profit_2": None,
         "rsi": round(rsi, 2),
         "status": "PAPER_SIGNAL",
-        "time": datetime.now(timezone.utc).isoformat()
+        "signal_time": now,
+        "candle_time": candle_time
     }
 
+    # LONG
     if direction == "LONG":
-        result["stop_loss"] = round(price - 1.5 * atr, 8)
-        result["take_profit_1"] = round(price + 1.5 * atr, 8)
-        result["take_profit_2"] = round(price + 2.5 * atr, 8)
+        result["stop_loss"] = round(
+            price - 1.5 * atr, 8
+        )
 
+        result["take_profit_1"] = round(
+            price + 1.5 * atr, 8
+        )
+
+        result["take_profit_2"] = round(
+            price + 2.5 * atr, 8
+        )
+
+    # SHORT
     elif direction == "SHORT":
-        result["stop_loss"] = round(price + 1.5 * atr, 8)
-        result["take_profit_1"] = round(price - 1.5 * atr, 8)
-        result["take_profit_2"] = round(price - 2.5 * atr, 8)
+        result["stop_loss"] = round(
+            price + 1.5 * atr, 8
+        )
+
+        result["take_profit_1"] = round(
+            price - 1.5 * atr, 8
+        )
+
+        result["take_profit_2"] = round(
+            price - 2.5 * atr, 8
+        )
 
     return result
 
 
+# ---------------- MARKET SCANNER ----------------
+
 def scan_market():
     global signals, errors, last_update
 
-    new_signals = []
-    new_errors = []
-
-    symbols = get_symbols()
-
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-
-        jobs = {
-            pool.submit(analyze, symbol): symbol
-            for symbol in symbols
+    if not scan_lock.acquire(blocking=False):
+        return {
+            "message": "اسکن دیگری در حال اجراست"
         }
 
-        for future in as_completed(jobs):
-            symbol = jobs[future]
+    try:
+        new_signals = []
+        new_errors = []
 
-            try:
-                result = future.result()
+        symbols = get_symbols()
 
-                if result["direction"] in ("LONG", "SHORT"):
-                    new_signals.append(result)
+        with ThreadPoolExecutor(
+            max_workers=MAX_WORKERS
+        ) as pool:
 
-            except Exception as exc:
-                new_errors.append({
-                    "symbol": symbol,
-                    "error": str(exc)[:200]
-                })
+            jobs = {
+                pool.submit(analyze, symbol): symbol
+                for symbol in symbols
+            }
 
-    new_signals.sort(
-        key=lambda item: item["score"],
-        reverse=True
-    )
+            for future in as_completed(jobs):
+                symbol = jobs[future]
 
-    with lock:
-        signals = new_signals
-        errors = new_errors
-        last_update = datetime.now(timezone.utc).isoformat()
+                try:
+                    result = future.result()
+
+                    if result["direction"] in (
+                        "LONG",
+                        "SHORT"
+                    ):
+                        new_signals.append(result)
+
+                except Exception as exc:
+                    new_errors.append({
+                        "symbol": symbol,
+                        "error": str(exc)[:200]
+                    })
+
+        new_signals.sort(
+            key=lambda item: item["score"],
+            reverse=True
+        )
+
+        save_signals(new_signals)
+
+        with lock:
+            signals = new_signals
+            errors = new_errors[:100]
+            last_update = datetime.now(
+                timezone.utc
+            ).isoformat()
+
+        return {
+            "signals": len(new_signals),
+            "errors": len(new_errors)
+        }
+
+    finally:
+        scan_lock.release()
 
 
 def scanner_loop():
     global errors
 
-    while True:
+    while not stop_event.is_set():
         try:
             scan_market()
 
@@ -373,22 +563,34 @@ def scanner_loop():
                     "error": str(exc)[:200]
                 }]
 
-        time.sleep(SCAN_INTERVAL)
+        stop_event.wait(SCAN_INTERVAL)
 
+
+# ---------------- STARTUP ----------------
 
 @app.on_event("startup")
 def start_scanner():
     try:
         init_db()
         print("Database connected successfully")
+
     except Exception as exc:
         print(f"Database error: {exc}")
+
+    stop_event.clear()
 
     threading.Thread(
         target=scanner_loop,
         daemon=True
     ).start()
 
+
+@app.on_event("shutdown")
+def stop_scanner():
+    stop_event.set()
+
+
+# ---------------- DASHBOARD ----------------
 
 @app.get("/", response_class=HTMLResponse)
 def dashboard():
@@ -398,67 +600,201 @@ def dashboard():
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>CryptoAI</title>
+
 <style>
-body{background:#101827;color:#fff;font-family:Tahoma,Arial;padding:20px}
+body{
+background:#101827;
+color:#fff;
+font-family:Tahoma,Arial;
+padding:20px
+}
+
 h1{color:#7dd3fc}
-.panel{background:#1b2940;padding:15px;border-radius:12px;margin:15px 0;overflow:auto}
-table{width:100%;min-width:650px;border-collapse:collapse}
-td,th{padding:12px;text-align:center;border-bottom:1px solid #35445e}
-.LONG{color:#4ade80}.SHORT{color:#fb7185}
+
+.panel{
+background:#1b2940;
+padding:15px;
+border-radius:12px;
+margin:15px 0;
+overflow:auto
+}
+
+table{
+width:100%;
+min-width:650px;
+border-collapse:collapse
+}
+
+td,th{
+padding:12px;
+text-align:center;
+border-bottom:1px solid #35445e
+}
+
+.LONG{color:#4ade80}
+.SHORT{color:#fb7185}
+
+button{
+padding:10px 18px;
+border:0;
+border-radius:8px;
+cursor:pointer
+}
 </style>
 </head>
+
 <body>
+
 <h1>CryptoAI | سیگنال فیوچرز</h1>
+
 <p>اسکن خودکار بازار | تایم‌فریم ۵ دقیقه</p>
-<div class="panel" id="status">در حال دریافت اطلاعات...</div>
+
+<button onclick="manualScan()">اسکن دستی</button>
+
+<div class="panel" id="status">
+در حال دریافت اطلاعات...
+</div>
+
 <div class="panel">
+
 <table>
 <thead>
 <tr>
-<th>نماد</th><th>جهت</th><th>امتیاز</th>
-<th>ورود</th><th>حد ضرر</th><th>هدف اول</th>
-<th>هدف دوم</th><th>RSI</th>
+<th>نماد</th>
+<th>جهت</th>
+<th>امتیاز</th>
+<th>ورود</th>
+<th>حد ضرر</th>
+<th>هدف اول</th>
+<th>هدف دوم</th>
+<th>RSI</th>
 </tr>
 </thead>
+
 <tbody id="rows"></tbody>
 </table>
+
 </div>
+
+<div class="panel">
+<h3>تاریخچه سیگنال‌ها</h3>
+<div id="history">در حال دریافت...</div>
+</div>
+
 <script>
+
 async function refresh(){
+
 try{
-const response=await fetch('/api/signals');
-const data=await response.json();
 
-document.getElementById('status').textContent=
-'آخرین اسکن: '+(data.last_update||'در انتظار')+
-' | سیگنال‌ها: '+data.signals.length+
-' | خطاها: '+data.errors.length;
+const response = await fetch('/api/signals');
+const data = await response.json();
 
-document.getElementById('rows').innerHTML=
-data.signals.length?
-data.signals.map(s=>
-'<tr><td>'+s.symbol+'</td><td class="'+s.direction+
-'">'+s.direction+'</td><td>'+s.score+
-'</td><td>'+s.entry+'</td><td>'+s.stop_loss+
-'</td><td>'+s.take_profit_1+'</td><td>'+
-s.take_profit_2+'</td><td>'+s.rsi+'</td></tr>'
-).join(''):
+document.getElementById('status').textContent =
+'آخرین اسکن: ' + (data.last_update || 'در انتظار') +
+' | سیگنال‌ها: ' + data.signals.length +
+' | خطاها: ' + data.errors.length;
+
+document.getElementById('rows').innerHTML =
+data.signals.length ?
+
+data.signals.map(s =>
+
+'<tr><td>' + s.symbol +
+'</td><td class="' + s.direction +
+'">' + s.direction +
+'</td><td>' + s.score +
+'</td><td>' + s.entry +
+'</td><td>' + s.stop_loss +
+'</td><td>' + s.take_profit_1 +
+'</td><td>' + s.take_profit_2 +
+'</td><td>' + s.rsi +
+'</td></tr>'
+
+).join('') :
+
 '<tr><td colspan="8">فعلاً سیگنالی وجود ندارد</td></tr>';
 
 }catch(e){
-document.getElementById('status').textContent=
+
+document.getElementById('status').textContent =
 'خطا در دریافت اطلاعات';
+
 }
+
 }
+
+
+async function loadHistory(){
+
+try{
+
+const response = await fetch('/api/history?limit=20');
+const data = await response.json();
+
+document.getElementById('history').innerHTML =
+
+data.history.map(s =>
+
+'<p>' + s.symbol +
+' | ' + s.direction +
+' | امتیاز: ' + s.score +
+' | ورود: ' + s.entry +
+' | ' + s.created_at +
+'</p>'
+
+).join('') || 'هنوز تاریخچه‌ای ثبت نشده است';
+
+}catch(e){
+
+document.getElementById('history').textContent =
+'خطا در دریافت تاریخچه';
+
+}
+
+}
+
+
+async function manualScan(){
+
+document.getElementById('status').textContent =
+'اسکن در حال اجراست...';
+
+try{
+
+await fetch('/api/scan', {
+method:'POST'
+});
+
+await refresh();
+
+}catch(e){
+
+document.getElementById('status').textContent =
+'خطا در اسکن';
+
+}
+
+}
+
+
 refresh();
+loadHistory();
+
 setInterval(refresh,15000);
+setInterval(loadHistory,60000);
+
 </script>
+
 </body>
 </html>"""
 
 
+# ---------------- API ENDPOINTS ----------------
+
 @app.get("/api/signals")
 def get_signals():
+
     with lock:
         return {
             "signals": list(signals),
@@ -467,8 +803,64 @@ def get_signals():
         }
 
 
+@app.get("/api/history")
+def get_history(limit: int = 50):
+
+    limit = max(1, min(limit, 200))
+
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+
+            cur.execute("""
+                SELECT
+                    symbol,
+                    direction,
+                    score,
+                    entry,
+                    stop_loss,
+                    take_profit_1,
+                    take_profit_2,
+                    rsi,
+                    status,
+                    signal_time,
+                    created_at
+                FROM trading_signals
+                ORDER BY created_at DESC
+                LIMIT %s
+            """, (limit,))
+
+            rows = cur.fetchall()
+
+    history = []
+
+    for row in rows:
+
+        history.append({
+            "symbol": row[0],
+            "direction": row[1],
+            "score": row[2],
+            "entry": row[3],
+            "stop_loss": row[4],
+            "take_profit_1": row[5],
+            "take_profit_2": row[6],
+            "rsi": row[7],
+            "status": row[8],
+            "signal_time": (
+                row[9].isoformat() if row[9] else None
+            ),
+            "created_at": (
+                row[10].isoformat() if row[10] else None
+            )
+        })
+
+    return {
+        "history": history
+    }
+
+
 @app.get("/api/markets")
 def get_markets():
+
     try:
         symbols = get_symbols()
 
@@ -478,15 +870,51 @@ def get_markets():
         }
 
     except Exception as exc:
-        return {"error": str(exc)}
+
+        return {
+            "error": str(exc)
+        }
 
 
 @app.get("/api/health")
 def health():
+
+    database = "DISCONNECTED"
+
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                cur.fetchone()
+
+        database = "CONNECTED"
+
+    except Exception:
+        pass
+
     with lock:
         return {
             "status": "ok",
+            "database": database,
             "signals": len(signals),
             "errors": len(errors),
             "last_update": last_update
         }
+
+
+@app.post("/api/scan")
+def manual_scan():
+
+    if scan_lock.locked():
+        return {
+            "message": "اسکن دیگری در حال اجراست"
+        }
+
+    threading.Thread(
+        target=scan_market,
+        daemon=True
+    ).start()
+
+    return {
+        "message": "اسکن شروع شد"
+    }
