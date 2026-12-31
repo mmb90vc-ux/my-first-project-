@@ -17,7 +17,8 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 
 INTERVAL = "5m"
 SCAN_INTERVAL = 300
-MIN_SCORE = 75
+MIN_SCORE = 95
+
 MAX_WORKERS = 8
 
 signals = []
