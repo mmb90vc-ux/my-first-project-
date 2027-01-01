@@ -830,7 +830,6 @@ def get_markets_endpoint():
     except Exception as exc:
         return {"error": str(exc)}
 
-
 @app.get("/api/health")
 def health():
     database = "DISCONNECTED"
@@ -845,10 +844,13 @@ def health():
 
     with lock:
         return {
-            "status": "ok", "database": database,
-            "signals": len(signals), "errors": len(errors),
+            "status": "ok",
+            "database": database,
+            "signals": len(signals),
+            "errors": len(errors),
             "last_update": last_update
         }
+        
 
 
 @app.post("/api/scan")
