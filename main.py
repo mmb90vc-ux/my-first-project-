@@ -195,15 +195,64 @@ def api_get(path, params=None):
     return response.json()
 
 
+TABDEAL_MARKETS_URL = "https://api1.tabdeal.org/r/fapi/v1/exchangeInfo"
+
+
 def get_symbols():
     global markets, markets_updated
 
     if markets and time.time() - markets_updated < 1800:
         return markets
 
+    response = requests.get(
+        TABDEAL_MARKETS_URL,
+        timeout=20
+    )
+    response.raise_for_status()
+
+    tabdeal_data = response.json()
+
+    tabdeal_symbols = {
+        str(item.get("baseAsset", "")).upper()
+        for item in tabdeal_data.get("symbols", [])
+        if item.get("status") == "TRADING"
+        and item.get("quoteAsset") == "USDT"
+    }
+
     data = api_get("/markets")
+
     if isinstance(data, dict):
         data = data.get("markets", data.get("data", []))
+
+    symbols = []
+
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+
+        market_id = str(item.get("id", "")).lower()
+        quote = str(item.get("quote_currency", "")).lower()
+        status = str(item.get("status", "")).lower()
+
+        if (
+            market_id.endswith("usdt-perp")
+            and quote == "usdt"
+            and status == "active"
+        ):
+            base = market_id[:-len("usdt-perp")].upper()
+
+            if base in tabdeal_symbols:
+                symbols.append(market_id)
+
+    if not symbols:
+        raise RuntimeError("بازار مشترک فعال تبدیل پیدا نشد")
+
+    markets = sorted(set(symbols))
+    markets_updated = time.time()
+
+    return markets
+
+    
     if not isinstance(data, list):
         raise RuntimeError("ساختار فهرست بازارها نامعتبر است")
 
